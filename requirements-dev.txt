@@ -1,0 +1,5 @@
+# Development/test dependencies for the Kiro Telegram Bot.
+# Install with: pip install -r requirements-dev.txt
+-r requirements.txt
+pytest==9.0.3
+hypothesis==6.152.6
