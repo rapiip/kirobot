@@ -1,0 +1,21 @@
+[Unit]
+Description=Kiro Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kiro
+Group=kiro
+WorkingDirectory=/opt/kiro-tele
+EnvironmentFile=/opt/kiro-tele/.env
+ExecStart=/opt/kiro-tele/.venv/bin/python /opt/kiro-tele/bot.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/kiro-tele/logs
+
+[Install]
+WantedBy=multi-user.target

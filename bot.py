@@ -18,9 +18,12 @@ import asyncio
 import enum
 import functools
 import logging
+import logging.handlers
 import os
 import re
+import secrets
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping, Optional, TYPE_CHECKING
@@ -54,24 +57,36 @@ logger = logging.getLogger("kiro_telegram_bot")
 # these so the two never drift apart.
 DEFAULT_LOG_DIR = Path("logs")
 LOG_FILE_NAME = "bot.log"
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB per rotated log file
+DEFAULT_LOG_BACKUP_COUNT = 5
 
 
-def setup_logging(log_dir: Path = DEFAULT_LOG_DIR) -> Path:
-    """Configure file logging to ``<log_dir>/bot.log`` for the module logger.
+def setup_logging(
+    log_dir: Path = DEFAULT_LOG_DIR,
+    *,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    backup_count: int = DEFAULT_LOG_BACKUP_COUNT,
+) -> Path:
+    """Configure rotating file logging to ``<log_dir>/bot.log`` for the module logger.
 
     Creates ``log_dir`` if it does not exist, then attaches a
-    :class:`logging.FileHandler` with a timestamped, leveled formatter to the
-    module-level :data:`logger` and sets its level to ``INFO`` so invocations,
-    unauthorized attempts, and errors recorded by the other layers are captured
-    in the Log_File (Requirements 19.1, 19.2). Calling this more than once with
-    the same destination does not add duplicate handlers. Returns the resolved
-    path of the log file.
+    :class:`logging.handlers.RotatingFileHandler` with a timestamped, leveled
+    formatter to the module-level :data:`logger` and sets its level to ``INFO``
+    so invocations, unauthorized attempts, and errors recorded by the other
+    layers are captured in the Log_File (Requirements 19.1, 19.2). Calling this
+    more than once with the same destination does not add duplicate handlers.
+    Returns the resolved path of the log file.
     """
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / LOG_FILE_NAME
 
-    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler = logging.handlers.RotatingFileHandler(
+        log_file,
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+        encoding="utf-8",
+    )
     handler.setFormatter(
         logging.Formatter(
             "%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -142,11 +157,15 @@ def read_log_tail(path: Path, n: int) -> list[str]:
 DEFAULT_COMMAND_TIMEOUT = 300
 DEFAULT_OUTPUT_CHUNK_SIZE = 3500
 DEFAULT_LOG_LINES = 80
+DEFAULT_RATE_LIMIT_SECONDS = 3
+DEFAULT_CONFIRM_TTL_SECONDS = 60
 
 # Valid ranges for the bounded integer settings (Requirement 1.10).
 COMMAND_TIMEOUT_RANGE = (1, 3600)
 OUTPUT_CHUNK_SIZE_RANGE = (1, 4096)
 LOG_LINES_RANGE = (1, 10000)
+RATE_LIMIT_SECONDS_RANGE = (0, 3600)
+CONFIRM_TTL_SECONDS_RANGE = (10, 600)
 
 
 class ConfigError(Exception):
@@ -168,6 +187,9 @@ class Config:
     command_timeout: int  # 1..3600, default 300
     output_chunk_size: int  # 1..4096, default 3500
     log_lines: int  # 1..10000, default 80
+    rate_limit_seconds: int = 0
+    confirm_high_risk: bool = False
+    confirm_ttl_seconds: int = DEFAULT_CONFIRM_TTL_SECONDS
 
 
 def parse_allowed_chat_ids(raw: str) -> set[int]:
@@ -264,6 +286,20 @@ def parse_bounded_int(
     return value
 
 
+def parse_bool_setting(raw: Optional[str], *, name: str, default: bool) -> bool:
+    """Parse a boolean environment setting."""
+    if raw is None:
+        return default
+    trimmed = raw.strip().lower()
+    if not trimmed:
+        return default
+    if trimmed in {"1", "true", "yes", "on"}:
+        return True
+    if trimmed in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{name} must be a boolean (true/false), got {raw!r}")
+
+
 def load_config(env: Mapping[str, str], cwd: Path) -> Config:
     """Load and validate the full configuration from an environment mapping.
 
@@ -318,6 +354,25 @@ def load_config(env: Mapping[str, str], cwd: Path) -> Config:
         low=LOG_LINES_RANGE[0],
         high=LOG_LINES_RANGE[1],
     )
+    rate_limit_seconds = parse_bounded_int(
+        env.get("RATE_LIMIT_SECONDS"),
+        name="RATE_LIMIT_SECONDS",
+        default=DEFAULT_RATE_LIMIT_SECONDS,
+        low=RATE_LIMIT_SECONDS_RANGE[0],
+        high=RATE_LIMIT_SECONDS_RANGE[1],
+    )
+    confirm_high_risk = parse_bool_setting(
+        env.get("CONFIRM_HIGH_RISK"),
+        name="CONFIRM_HIGH_RISK",
+        default=True,
+    )
+    confirm_ttl_seconds = parse_bounded_int(
+        env.get("CONFIRM_TTL_SECONDS"),
+        name="CONFIRM_TTL_SECONDS",
+        default=DEFAULT_CONFIRM_TTL_SECONDS,
+        low=CONFIRM_TTL_SECONDS_RANGE[0],
+        high=CONFIRM_TTL_SECONDS_RANGE[1],
+    )
 
     return Config(
         bot_token=bot_token,
@@ -328,6 +383,9 @@ def load_config(env: Mapping[str, str], cwd: Path) -> Config:
         command_timeout=command_timeout,
         output_chunk_size=output_chunk_size,
         log_lines=log_lines,
+        rate_limit_seconds=rate_limit_seconds,
+        confirm_high_risk=confirm_high_risk,
+        confirm_ttl_seconds=confirm_ttl_seconds,
     )
 
 
@@ -903,15 +961,104 @@ class UserState:
     ``project_alias`` is the alias of the sender's active project (defaults to
     ``Config.default_project`` when the state is first created). ``current_task``
     is the optional in-flight execution task used by the concurrency guard,
-    ``/queue``, and ``/cancel``.
+    ``/queue``, and ``/cancel``. ``last_exec_time`` tracks the monotonic
+    timestamp of the most recent execution command for per-chat rate limiting.
     """
 
     project_alias: str
     current_task: Optional[asyncio.Task] = None
+    last_exec_time: Optional[float] = None
 
 
 # In-memory per-chat state, keyed by chat ID. Not persisted; resets on restart.
 _user_states: dict[int, UserState] = {}
+
+
+def check_rate_limit(
+    state: UserState, cooldown_seconds: float, now: Optional[float] = None
+) -> float:
+    """Return remaining cooldown seconds (>0) if rate-limited, else 0.0."""
+    if cooldown_seconds <= 0 or state.last_exec_time is None:
+        return 0.0
+    current = time.monotonic() if now is None else now
+    remaining = cooldown_seconds - (current - state.last_exec_time)
+    return remaining if remaining > 0 else 0.0
+
+
+def record_rate_limit(state: UserState, now: Optional[float] = None) -> None:
+    """Record the timestamp of an execution command for rate limiting."""
+    state.last_exec_time = time.monotonic() if now is None else now
+
+
+@dataclass
+class PendingConfirmation:
+    """Pending 2-step inline keyboard confirmation for high-risk commands."""
+
+    token: str
+    chat_id: int
+    action: str  # "runtrusted" | "delete_session"
+    args: tuple[str, ...]
+    expires_at: float
+
+
+_MAX_PENDING_CONFIRMATIONS = 200
+_pending_confirmations: dict[str, PendingConfirmation] = {}
+
+
+def prune_expired_confirmations(now: Optional[float] = None) -> int:
+    """Remove expired confirmation tokens and return count removed."""
+    current = time.monotonic() if now is None else now
+    expired = [
+        tok for tok, item in _pending_confirmations.items() if current > item.expires_at
+    ]
+    for tok in expired:
+        _pending_confirmations.pop(tok, None)
+    return len(expired)
+
+
+def create_pending_confirmation(
+    chat_id: int,
+    action: str,
+    args: tuple[str, ...],
+    *,
+    ttl_seconds: int = DEFAULT_CONFIRM_TTL_SECONDS,
+    now: Optional[float] = None,
+) -> PendingConfirmation:
+    """Create and store a bounded pending confirmation token."""
+    current = time.monotonic() if now is None else now
+    prune_expired_confirmations(current)
+    while len(_pending_confirmations) >= _MAX_PENDING_CONFIRMATIONS:
+        oldest_key = next(iter(_pending_confirmations))
+        _pending_confirmations.pop(oldest_key, None)
+
+    token = secrets.token_urlsafe(9)
+    pending = PendingConfirmation(
+        token=token,
+        chat_id=chat_id,
+        action=action,
+        args=args,
+        expires_at=current + ttl_seconds,
+    )
+    _pending_confirmations[token] = pending
+    return pending
+
+
+def build_confirmation_keyboard(token: str):
+    """Build an InlineKeyboardMarkup with Confirm and Cancel buttons."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "\u2705 Confirm", callback_data=f"confirm:{token}"
+                ),
+                InlineKeyboardButton(
+                    "\u274c Cancel", callback_data=f"cancel:{token}"
+                ),
+            ]
+        ]
+    )
 
 
 def get_state(chat_id: int) -> UserState:
@@ -1143,6 +1290,27 @@ async def delete_session_command(
         if message is not None:
             await message.reply_text("Format: /delete_session <session_id>")
         return
+
+    config = get_config()
+    if config.confirm_high_risk:
+        chat_id = get_chat_id(update)
+        if chat_id is None:
+            return
+        pending = create_pending_confirmation(
+            chat_id,
+            "delete_session",
+            (session_id,),
+            ttl_seconds=config.confirm_ttl_seconds,
+        )
+        message = getattr(update, "effective_message", None) if update else None
+        if message is not None:
+            await message.reply_text(
+                f"\u26a0\ufe0f Confirm deletion of saved session {session_id!r}?\n"
+                f"This confirmation expires in {config.confirm_ttl_seconds}s.",
+                reply_markup=build_confirmation_keyboard(pending.token),
+            )
+        return
+
     await _run_readonly_command(
         update, "/delete_session", ["chat", "--delete-session", session_id]
     )
@@ -1334,6 +1502,22 @@ async def _run_execution_command(
             await message.reply_text(_BUSY_NOTICE)
         return
 
+    # Per-chat rate limit check before spawning a subprocess.
+    remaining = check_rate_limit(state, config.rate_limit_seconds)
+    if remaining > 0:
+        logger.warning(
+            "Rate limit hit for %s (chat %s): %.1fs remaining",
+            command,
+            chat_id,
+            remaining,
+        )
+        if message is not None:
+            await message.reply_text(
+                f"Rate limit active. Please wait {remaining:.1f}s before running another command."
+            )
+        return
+    record_rate_limit(state)
+
     # Optional pre-run notice (e.g. the /runtrusted full-trust warning) is sent
     # before the result is produced (Requirement 7.2).
     if pre_notice is not None and message is not None:
@@ -1424,6 +1608,35 @@ async def runtrusted_command(
         if message is not None:
             await message.reply_text("Format: /runtrusted <prompt>")
         return
+
+    config = get_config()
+    chat_id = get_chat_id(update)
+    if config.confirm_high_risk:
+        if chat_id is None:
+            return
+        state = get_state(chat_id)
+        if is_task_running(state):
+            message = getattr(update, "effective_message", None) if update else None
+            if message is not None:
+                await message.reply_text(_BUSY_NOTICE)
+            return
+        pending = create_pending_confirmation(
+            chat_id,
+            "runtrusted",
+            (prompt,),
+            ttl_seconds=config.confirm_ttl_seconds,
+        )
+        preview = prompt if len(prompt) <= 180 else f"{prompt[:177]}..."
+        message = getattr(update, "effective_message", None) if update else None
+        if message is not None:
+            await message.reply_text(
+                "\u26a0\ufe0f Confirm /runtrusted (FULL tool trust: --trust-all-tools)?\n"
+                f"Prompt: {preview}\n"
+                f"This confirmation expires in {config.confirm_ttl_seconds}s.",
+                reply_markup=build_confirmation_keyboard(pending.token),
+            )
+        return
+
     await _run_execution_command(
         update,
         "/runtrusted",
@@ -1874,12 +2087,139 @@ async def error_handler(update: object, context: object) -> None:
             pass
 
 
+async def confirm_callback_handler(
+    update: "Update", context: "ContextTypes.DEFAULT_TYPE"
+) -> None:
+    """Handle inline confirmation callbacks for /runtrusted and /delete_session."""
+    query = getattr(update, "callback_query", None) if update else None
+    if query is None:
+        return
+
+    chat_id = get_chat_id(update)
+    if chat_id is None:
+        query_msg = getattr(query, "message", None)
+        msg_chat = getattr(query_msg, "chat", None)
+        raw_id = getattr(msg_chat, "id", None)
+        if raw_id is not None:
+            try:
+                chat_id = int(raw_id)
+            except (TypeError, ValueError):
+                chat_id = None
+
+    config = get_config()
+    if not is_authorized(chat_id, config.allowed_chat_ids):
+        logger.warning("Unauthorized callback attempt from chat ID %s", chat_id)
+        try:
+            await query.answer("Unauthorized.", show_alert=True)
+        except Exception:  # pragma: no cover
+            pass
+        return
+
+    data = getattr(query, "data", "") or ""
+    if ":" not in data:
+        await query.answer("Invalid confirmation payload.", show_alert=True)
+        return
+    op, token = data.split(":", 1)
+    if op not in {"confirm", "cancel"} or not token:
+        await query.answer("Invalid confirmation action.", show_alert=True)
+        return
+
+    pending = _pending_confirmations.get(token)
+    if pending is None:
+        await query.answer(
+            "Confirmation expired or already processed.", show_alert=True
+        )
+        try:
+            await query.edit_message_text("Confirmation expired or already processed.")
+        except Exception:  # pragma: no cover
+            pass
+        return
+
+    if pending.chat_id != chat_id:
+        logger.warning(
+            "Callback chat ID mismatch for token %s: expected %s, got %s",
+            token,
+            pending.chat_id,
+            chat_id,
+        )
+        await query.answer(
+            "This confirmation belongs to a different chat.", show_alert=True
+        )
+        return
+
+    _pending_confirmations.pop(token, None)
+    if time.monotonic() > pending.expires_at:
+        await query.answer("Confirmation expired.", show_alert=True)
+        try:
+            await query.edit_message_text(
+                "Confirmation expired. Please run the command again."
+            )
+        except Exception:  # pragma: no cover
+            pass
+        return
+
+    if op == "cancel":
+        await query.answer("Cancelled.")
+        try:
+            await query.edit_message_text(f"Cancelled /{pending.action}.")
+        except Exception:  # pragma: no cover
+            pass
+        return
+
+    await query.answer("Confirmed.")
+    try:
+        await query.edit_message_text(f"Confirmed /{pending.action}. Executing...")
+    except Exception:  # pragma: no cover
+        pass
+
+    # Ensure effective_update carries effective_message and effective_chat for downstream helpers.
+    effective_message = getattr(update, "effective_message", None) or getattr(
+        query, "message", None
+    )
+    effective_chat = getattr(update, "effective_chat", None)
+    if effective_chat is None:
+        from types import SimpleNamespace
+
+        effective_chat = SimpleNamespace(id=chat_id)
+    if (
+        getattr(update, "effective_message", None) is None
+        or getattr(update, "effective_chat", None) is None
+    ):
+        from types import SimpleNamespace
+
+        effective_update = SimpleNamespace(
+            effective_chat=effective_chat,
+            effective_message=effective_message,
+            callback_query=query,
+        )
+    else:
+        effective_update = update
+
+    if pending.action == "runtrusted":
+        prompt = pending.args[0]
+        await _run_execution_command(
+            effective_update,
+            "/runtrusted",
+            build_trusted_args(prompt),
+            pre_notice=(
+                "\u26a0\ufe0f Running with FULL tool trust (--trust-all-tools). "
+                "Kiro may use any tool without further confirmation."
+            ),
+        )
+    elif pending.action == "delete_session":
+        session_id = pending.args[0]
+        await _run_readonly_command(
+            effective_update, "/delete_session", ["chat", "--delete-session", session_id]
+        )
+
+
 def build_application(config: Config):
     """Build the python-telegram-bot ``Application`` wired with all handlers.
 
     Uses the python-telegram-bot 21.x API: ``ApplicationBuilder().token(...)
     .build()``, a ``CommandHandler`` registered for every entry in
-    :data:`COMMAND_HANDLERS`, and the global :func:`error_handler` installed via
+    :data:`COMMAND_HANDLERS`, a ``CallbackQueryHandler`` for 2-step confirmation
+    callbacks, and the global :func:`error_handler` installed via
     ``add_error_handler``. ``telegram.ext`` is imported here (not at module
     level) so that ``import bot`` continues to work for the pure-logic tests in
     environments where python-telegram-bot is not installed.
@@ -1889,12 +2229,20 @@ def build_application(config: Config):
 
     Requirements: 20.1, 20.2, 20.3
     """
-    from telegram.ext import ApplicationBuilder, CommandHandler
+    from telegram.ext import (
+        ApplicationBuilder,
+        CallbackQueryHandler,
+        CommandHandler,
+    )
 
     application = ApplicationBuilder().token(config.bot_token).build()
 
     for command, handler in COMMAND_HANDLERS.items():
         application.add_handler(CommandHandler(command, handler))
+
+    application.add_handler(
+        CallbackQueryHandler(confirm_callback_handler, pattern=r"^(?:confirm|cancel):")
+    )
 
     # Install the global error handler last so any exception escaping a command
     # handler is caught and the bot keeps polling (Requirements 20.1, 20.3).
