@@ -30,8 +30,38 @@ ALIAS_ALPHABET = string.ascii_letters + string.digits + "_-"
 alias_strategy = st.text(alphabet=ALIAS_ALPHABET, min_size=1, max_size=10)
 
 # Paths use safe characters with no ',' or ':' so the first-':' split is clean.
+# Exclude Windows reserved device names (e.g. CON, PRN, AUX, NUL, COM1-9, LPT1-9,
+# including case-insensitive and extension forms like NUL.txt) and incomplete UNC
+# prefixes ('//...') because on Windows Python 3.12 Path('//./NUL').is_absolute()
+# and Path('//a').is_absolute() return False.
+WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _is_valid_test_path(path: str) -> bool:
+    if path.startswith("//"):
+        return False
+    for segment in path.replace("\\", "/").split("/"):
+        if not segment:
+            continue
+        stem = segment.split(".", 1)[0].upper()
+        if stem in WINDOWS_RESERVED_DEVICE_NAMES:
+            return False
+    return True
+
+
 PATH_ALPHABET = string.ascii_letters + string.digits + "_-./"
-path_strategy = st.text(alphabet=PATH_ALPHABET, min_size=1, max_size=20)
+path_strategy = st.text(alphabet=PATH_ALPHABET, min_size=1, max_size=20).filter(
+    _is_valid_test_path
+)
 
 WHITESPACE = [" ", "\t", "  ", " \t ", ""]
 
@@ -142,6 +172,7 @@ def test_property_3_projects_resolved_absolute_paths(mapping):
     assert set(result.keys()) == set(mapping.keys())
     for alias, path in mapping.items():
         resolved = result[alias]
+        assert _is_valid_test_path(path)
         assert resolved.is_absolute()
         assert resolved == Path(path).expanduser().resolve()
 
